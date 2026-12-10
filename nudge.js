@@ -74,7 +74,7 @@ function build() {
   <select id="gbn-sens2" class="gbn-btn"><option value="low">Low sensitivity</option><option value="medium">Medium sensitivity</option><option value="high">High sensitivity</option></select></div></div>
 <div id="gbn-consent"><h2>Before the camera turns on</h2>
   <p>Gentle Break Nudge uses your camera to estimate your breathing rate while you work, and suggests a short break when your breathing runs faster than your own usual for a while, or when it’s been a long time since your last break.</p>
-  <p>Camera frames go to the SmartSpectra SDK to calculate readings. This app does not save video or readings. See Presage’s Telemetry and Privacy page for what the SDK itself may send. This is a wellbeing helper, not a medical device.</p>
+  <p>Camera frames go to the SmartSpectra SDK to calculate readings. This app does not save video or readings. The SDK also sends usage summaries to Presage by default (device model, frame-rate statistics, error codes), but not your video or your breathing values. Presage can link these summaries to this app’s SDK account. This is a wellbeing helper, not a medical device.</p>
   <p>The camera is on only after you press Start. A “Camera on” badge stays visible, and you can press Stop at any time.</p>
   <div class="gbn-row"><button class="gbn-btn gbn-primary" id="gbn-agree">I agree, continue</button><button class="gbn-btn" id="gbn-decline">Not now</button></div></div>`;
     document.body.appendChild(root);
