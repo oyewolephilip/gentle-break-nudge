@@ -39,7 +39,7 @@ const { Chart } = require('chart.js/auto');
 // macOS, DPAPI on Windows, libsecret on Linux) or from a signed config
 // blob your backend serves — don't bake it into the renderer bundle.
 const API_KEY = require('./config.local.js');
-if (API_KEY === 'YOUR_API_KEY_HERE') {
+if (API_KEY === 'YOUR_API_KEY_HERE') {	
     console.warn(
         '[sample] API_KEY is the placeholder value — edit renderer.js and ' +
         'paste your real key from https://physiology.presagetech.com/ ' +
@@ -382,14 +382,16 @@ async function startMeasurement() {
     clearCharts();
     try {
         if (!sdk) buildSdk();
+        if (true) {
         const lowRes = await navigator.mediaDevices.getUserMedia({
-            video: { width: { ideal: 480 }, height: { ideal: 360 }, frameRate: { ideal: 30, min: 25 } },
+            video: { width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: 30 } },
             audio: false,
         });
         sdk.useMediaStream(lowRes);
         { const st = lowRes.getVideoTracks()[0].getSettings(); document.title = 'cam ' + st.width + 'x' + st.height + ' @ ' + st.frameRate + 'fps'; }
         activeStream = lowRes;
         els.preview.srcObject = lowRes;
+        }
         // The SDK acquires the camera itself and emits 'streamAvailable'
         // with the live MediaStream — see the listener in buildSdk(). Host
         // apps that need a custom camera, virtual source, or
@@ -460,3 +462,6 @@ applyCardioVisibility();
 window.addEventListener('beforeunload', () => {
     if (sdk) { try { sdk.destroy(); } catch { /* already destroyed */ } }
 });
+
+// fps probe: shows frames actually delivered in the window title
+(function () { const v = els.preview; if (!v || !v.requestVideoFrameCallback) return; let n = 0, t0 = performance.now(); const cb = (now) => { n++; if (now - t0 >= 1000) { document.title = 'delivered ' + n + ' fps'; n = 0; t0 = now; } v.requestVideoFrameCallback(cb); }; v.requestVideoFrameCallback(cb); })();
