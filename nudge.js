@@ -1,42 +1,53 @@
-// nudge.js — Gentle Break Nudge: consent, baseline, tension/timer rules, and UI.
-// Loaded from renderer.js with require('./nudge.js') and bundled by esbuild.
+// nudge.js (v2) — Gentle Break Nudge: consent, baseline, nudge rules, adaptive breathing pacer,
+// live feedback, accessibility options and a session summary. Bundled by esbuild via renderer.js.
 'use strict';
 
-const CFG = {
-    baselineMs: 60 * 1000,        // learn calm baseline for 1 minute
-    elevatedMs: 60 * 1000,        // above baseline for 1 minute -> nudge
-    timerMs: 45 * 60 * 1000,      // backup break timer
-    snoozeMs: 5 * 60 * 1000,
-    minBaselineSamples: 5,
-    minAbsRise: 2,                // breaths/min above baseline, besides the %
-    staleMs: 10 * 1000,           // ignore readings older than this
-};
+const CFG = { baselineMs: 60000, elevatedMs: 60000, timerMs: 45 * 60000, snoozeMs: 5 * 60000, minBaselineSamples: 5, minAbsRise: 2, staleMs: 10000, settleMs: 15000 };
 const SENS = { low: 0.25, medium: 0.15, high: 0.10 };
 
 const store = {
     get(k, d) { try { const v = localStorage.getItem('gbn.' + k); return v === null ? d : v; } catch { return d; } },
     set(k, v) { try { localStorage.setItem('gbn.' + k, v); } catch { /* storage unavailable */ } },
 };
-
-const st = {
-    phase: 'idle',            // idle | baseline | monitoring | paused
-    prevPhase: 'idle',
-    sim: false, tense: false, simTimer: null, tickTimer: null, breathTimer: null,
-    startedAt: 0, baseline: null, samples: [], recent: [], lastReadingAt: 0,
-    elevatedSince: null, lastBreak: 0, snoozeUntil: 0, nudgeOpen: false,
-    sens: SENS[store.get('sens', 'medium')] ? store.get('sens', 'medium') : 'medium',
-};
-
+const flag = (k, d) => store.get(k, d) === '1';
+const $ = (id) => document.getElementById(id);
 const mean = (a) => a.reduce((x, y) => x + y, 0) / a.length;
 const median = (a) => { const s = [...a].sort((x, y) => x - y); const m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
-const $ = (id) => document.getElementById(id);
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const newStats = () => ({ started: Date.now(), nudges: 0, tension: 0, timer: 0, breaks: 0, snoozes: 0, settled: 0, settleSecs: [] });
+
+const st = {
+    phase: 'idle', prevPhase: 'idle', sim: false, tense: false, simTimer: null, tickTimer: null,
+    startedAt: 0, baseline: null, samples: [], recent: [], lastReadingAt: 0, elevatedSince: null,
+    lastBreak: 0, snoozeUntil: 0, nudgeOpen: false, settledSince: null, settled: false, liveAt: 0,
+    returnFocus: null, stats: null,
+    sens: SENS[store.get('sens', 'medium')] ? store.get('sens', 'medium') : 'medium',
+};
+const pc = { raf: 0, last: 0, t0: 0, c0: 4000, cycle: 4000, phase: 0, inhale: true, cues: 0 };
+
+// ---------- Sound and voice (both optional, set in the panel) ----------
+let actx = null;
+function chime() {
+    if (!flag('chime', '1')) return;
+    try {
+        actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+        const o = actx.createOscillator(), g = actx.createGain(), t = actx.currentTime;
+        o.type = 'sine'; o.frequency.value = 528;
+        g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.15, t + 0.05); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.9);
+        o.connect(g); g.connect(actx.destination); o.start(); o.stop(t + 1);
+    } catch { /* audio unavailable */ }
+}
+function say(text) {
+    if (!flag('voice', '0')) return;
+    try { speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(text); u.rate = 0.9; speechSynthesis.speak(u); } catch { /* speech unavailable */ }
+}
 
 // ---------- UI ----------
 const CSS = `
 #gbn-chip{position:fixed;top:12px;right:12px;z-index:9000;display:none;align-items:center;gap:10px;padding:6px 8px 6px 12px;border-radius:999px;background:#1b2440;color:#e8ecff;font:13px "Segoe UI",sans-serif;border:1px solid #3a4676}
 #gbn-chip i{width:9px;height:9px;border-radius:50%;background:#ff7a6b}
 #gbn-chip button{border:0;border-radius:999px;padding:4px 12px;background:#e8ecff;color:#1b2440;font:inherit;cursor:pointer}
-#gbn-panel{position:fixed;right:12px;bottom:12px;z-index:9000;width:250px;padding:12px 14px;border-radius:12px;background:#1b2440;color:#e8ecff;font:13px "Segoe UI",sans-serif;border:1px solid #3a4676}
+#gbn-panel{position:fixed;right:12px;bottom:12px;z-index:9000;width:260px;padding:12px 14px;border-radius:12px;background:#1b2440;color:#e8ecff;font:13px "Segoe UI",sans-serif;border:1px solid #3a4676}
 #gbn-panel b{display:block;margin-bottom:6px;font-size:14px;cursor:pointer}
 #gbn-panel.min{width:auto;padding:8px 14px}
 #gbn-panel.min b{margin:0}
@@ -45,17 +56,21 @@ const CSS = `
 #gbn-panel label{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px}
 #gbn-panel select,.gbn-btn{font:inherit;border-radius:8px;border:1px solid #3a4676;background:#243058;color:#e8ecff;padding:5px 9px;cursor:pointer}
 #gbn-link{background:none;border:0;color:#9fb0ff;padding:0;margin-top:8px;font:12px "Segoe UI",sans-serif;cursor:pointer;text-decoration:underline}
-#gbn-overlay,#gbn-consent{position:fixed;inset:0;z-index:9500;display:none;align-items:center;justify-content:center;flex-direction:column;text-align:center;color:#f2f0ff;padding:24px}
+#gbn-overlay,#gbn-consent,#gbn-summary{position:fixed;inset:0;z-index:9500;display:none;align-items:center;justify-content:center;flex-direction:column;text-align:center;color:#f2f0ff;padding:24px}
 #gbn-overlay{background:rgba(14,22,48,.93)}
-#gbn-consent{background:rgba(14,22,48,.97);z-index:9600}
-#gbn-circle{width:220px;height:220px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#ffd9c2,#c9a7ff 60%,#6f7fe8);animation:gbn-breathe 10s ease-in-out infinite}
-@keyframes gbn-breathe{0%{transform:scale(.55)}40%{transform:scale(1)}100%{transform:scale(.55)}}
-@media (prefers-reduced-motion:reduce){#gbn-circle{animation-duration:20s}}
+#gbn-consent,#gbn-summary{background:rgba(14,22,48,.97);z-index:9600}
+#gbn-circle{width:220px;height:220px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#ffd9c2,#c9a7ff 60%,#6f7fe8);transform:scale(.55)}
 #gbn-cue{margin:18px 0 4px;font:28px Georgia,serif}
-#gbn-msg,#gbn-consent p{max-width:520px;margin:6px 0 20px;font:16px/1.5 "Segoe UI",sans-serif;color:#cdd3f5}
-#gbn-consent h2{font:30px Georgia,serif;margin:0 0 8px}
+#gbn-msg,#gbn-live,#gbn-consent p,#gbn-summary p{max-width:540px;margin:6px 0 14px;font:16px/1.5 "Segoe UI",sans-serif;color:#cdd3f5}
+#gbn-live{min-height:1.5em;color:#ffd9c2}
+#gbn-consent h2,#gbn-summary h2{font:30px Georgia,serif;margin:0 0 8px}
 .gbn-row{display:flex;gap:10px;flex-wrap:wrap;justify-content:center;align-items:center}
-.gbn-primary{background:#e8ecff;color:#1b2440;border-color:#e8ecff}
+.gbn-primary{background:#e8ecff !important;color:#1b2440 !important;border-color:#e8ecff !important}
+.gbn-hc #gbn-overlay,.gbn-hc #gbn-consent,.gbn-hc #gbn-summary{background:#000}
+.gbn-hc #gbn-msg,.gbn-hc #gbn-live,.gbn-hc #gbn-consent p,.gbn-hc #gbn-summary p{color:#fff;font-size:21px}
+.gbn-hc .gbn-btn,.gbn-hc #gbn-panel,.gbn-hc #gbn-chip{border:2px solid #fff;font-size:15px}
+.gbn-hc #gbn-circle{background:#fff}
+:is(#gbn-overlay,#gbn-consent,#gbn-summary,#gbn-panel,#gbn-chip) :focus-visible,#gbn-title:focus-visible{outline:3px solid #ffd24a;outline-offset:2px}
 `;
 
 function build() {
@@ -64,45 +79,69 @@ function build() {
     const root = document.createElement('div');
     root.innerHTML = `
 <div id="gbn-chip"><i></i><span>Camera on</span><button id="gbn-chip-stop">Stop</button></div>
-<div id="gbn-panel" class="min"><b id="gbn-title">Gentle Break Nudge ?</b><p id="gbn-status">Not running.</p>
-  <label>Sensitivity <select id="gbn-sens"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select></label>
+<div id="gbn-panel" class="min"><b id="gbn-title" role="button" tabindex="0" aria-expanded="false">Gentle Break Nudge ▸</b>
+  <p id="gbn-status" aria-live="polite">Not running.</p>
+  <label>Sensitivity <select id="gbn-sens" aria-label="Sensitivity"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select></label>
+  <label><span>Voice guide</span><input type="checkbox" id="gbn-voice"></label>
+  <label><span>Soft chime</span><input type="checkbox" id="gbn-chime"></label>
+  <label><span>High contrast, larger text</span><input type="checkbox" id="gbn-hc"></label>
   <button class="gbn-btn" id="gbn-pause" disabled>Pause monitoring</button><br>
   <button id="gbn-link">Withdraw camera consent</button></div>
-<div id="gbn-overlay"><div id="gbn-circle"></div><div id="gbn-cue">Breathe in</div><p id="gbn-msg"></p>
+<div id="gbn-overlay" role="dialog" aria-modal="true" aria-label="Time for a short break"><div id="gbn-circle"></div><div id="gbn-cue" aria-hidden="true">Breathe in</div>
+  <p id="gbn-msg" aria-live="polite"></p><p id="gbn-live" aria-live="polite"></p><canvas id="gbn-trace" width="420" height="90" style="max-width:90%;margin:0 0 12px" role="img" aria-label="Your breathing rate during this break, compared with your usual rate"></canvas>
   <div class="gbn-row"><button class="gbn-btn gbn-primary" id="gbn-dismiss">I’m taking a break</button>
   <button class="gbn-btn" id="gbn-snooze">Snooze 5 min</button><button class="gbn-btn" id="gbn-pause2">Pause monitoring</button>
-  <select id="gbn-sens2" class="gbn-btn"><option value="low">Low sensitivity</option><option value="medium">Medium sensitivity</option><option value="high">High sensitivity</option></select></div></div>
-<div id="gbn-consent"><h2>Before the camera turns on</h2>
-  <p>Gentle Break Nudge uses your camera to estimate your breathing rate while you work, and suggests a short break when your breathing runs faster than your own usual for a while, or when it’s been a long time since your last break.</p>
+  <select id="gbn-sens2" class="gbn-btn" aria-label="Sensitivity"><option value="low">Low sensitivity</option><option value="medium">Medium sensitivity</option><option value="high">High sensitivity</option></select></div></div>
+<div id="gbn-consent" role="dialog" aria-modal="true" aria-labelledby="gbn-consent-h"><h2 id="gbn-consent-h">Before the camera turns on</h2>
+  <p>Gentle Break Nudge uses your camera to estimate your breathing rate while you work, and suggests a short break when your breathing runs faster than your own usual for a while, or when it has been a long time since your last break.</p>
   <p>Camera frames go to the SmartSpectra SDK to calculate readings. This app does not save video or readings. The SDK also sends usage summaries to Presage by default (device model, frame-rate statistics, error codes), but not your video or your breathing values. Presage can link these summaries to this app’s SDK account. This is a wellbeing helper, not a medical device.</p>
   <p>The camera is on only after you press Start. A “Camera on” badge stays visible, and you can press Stop at any time.</p>
-  <div class="gbn-row"><button class="gbn-btn gbn-primary" id="gbn-agree">I agree, continue</button><button class="gbn-btn" id="gbn-decline">Not now</button></div></div>`;
+  <div class="gbn-row"><button class="gbn-btn gbn-primary" id="gbn-agree">I agree, continue</button><button class="gbn-btn" id="gbn-decline">Not now</button></div></div>
+<div id="gbn-summary" role="dialog" aria-modal="true" aria-labelledby="gbn-sum-h"><h2 id="gbn-sum-h">Session summary</h2><p id="gbn-sum-body"></p>
+  <div class="gbn-row"><button class="gbn-btn gbn-primary" id="gbn-sum-close">Close</button></div></div>`;
     document.body.appendChild(root);
     for (const id of ['gbn-sens', 'gbn-sens2']) { $(id).value = st.sens; $(id).addEventListener('change', (e) => setSens(e.target.value)); }
+    for (const [id, key, def] of [['gbn-voice', 'voice', '0'], ['gbn-chime', 'chime', '1'], ['gbn-hc', 'hc', '0']]) {
+        $(id).checked = flag(key, def);
+        $(id).addEventListener('change', (e) => { store.set(key, e.target.checked ? '1' : '0'); applyContrast(); });
+    }
+    applyContrast();
+    const toggleTitle = () => { const p = $('gbn-panel'); p.classList.toggle('min'); const m = p.classList.contains('min'); $('gbn-title').textContent = m ? 'Gentle Break Nudge ▸' : 'Gentle Break Nudge ▾'; $('gbn-title').setAttribute('aria-expanded', String(!m)); };
+    $('gbn-title').addEventListener('click', toggleTitle);
+    $('gbn-title').addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleTitle(); } });
     $('gbn-pause').addEventListener('click', togglePause);
-    $('gbn-title').addEventListener('click', () => { const p = $('gbn-panel'); p.classList.toggle('min'); $('gbn-title').textContent = p.classList.contains('min') ? 'Gentle Break Nudge ?' : 'Gentle Break Nudge ?'; });
     $('gbn-pause2').addEventListener('click', togglePause);
     $('gbn-dismiss').addEventListener('click', dismiss);
     $('gbn-snooze').addEventListener('click', snooze);
+    $('gbn-sum-close').addEventListener('click', () => show('gbn-summary', false));
     $('gbn-chip-stop').addEventListener('click', () => { if (st.sim) end(); else { const b = $('btn-stop'); if (b) b.click(); end(); } });
     $('gbn-link').addEventListener('click', () => { store.set('consent', 'no'); setStatus('Consent withdrawn. You’ll be asked again before the camera starts.'); });
     window.addEventListener('keydown', (e) => {
-        if (!(e.ctrlKey && e.shiftKey)) return;
-        if (e.code === 'KeyS') startSim();
-        if (e.code === 'KeyT' && st.sim) st.tense = !st.tense;   // hidden demo shortcuts
+        if (e.ctrlKey && e.shiftKey && e.code === 'KeyS') { startSim(); return; }          // hidden demo shortcuts
+        if (e.ctrlKey && e.shiftKey && e.code === 'KeyT' && st.sim) { st.tense = !st.tense; return; }
+        const open = ['gbn-consent', 'gbn-summary', 'gbn-overlay'].find((id) => $(id).style.display === 'flex');
+        if (!open) return;
+        if (e.key === 'Escape') { e.preventDefault(); if (open === 'gbn-overlay') dismiss(); else if (open === 'gbn-summary') show('gbn-summary', false); else $('gbn-decline').click(); }
+        if (e.key === 'Tab') {   // keep keyboard focus inside the open dialog
+            const f = [...$(open).querySelectorAll('button,select,input')].filter((x) => !x.disabled);
+            if (!f.length) return;
+            const i = f.indexOf(document.activeElement);
+            if (e.shiftKey && i <= 0) { e.preventDefault(); f[f.length - 1].focus(); } else if (!e.shiftKey && i === f.length - 1) { e.preventDefault(); f[0].focus(); }
+        }
     });
 }
 
+function applyContrast() { document.documentElement.classList.toggle('gbn-hc', flag('hc', '0')); }
 function setStatus(t) { const el = $('gbn-status'); if (el) el.textContent = t; }
 function setSens(v) { st.sens = v; store.set('sens', v); $('gbn-sens').value = v; $('gbn-sens2').value = v; }
-function show(id, on) { $(id).style.display = on ? (id === 'gbn-chip' ? 'flex' : (id === 'gbn-panel' ? 'block' : 'flex')) : 'none'; }
+function show(id, on) { $(id).style.display = on ? (id === 'gbn-panel' ? 'block' : 'flex') : 'none'; }
 
 // ---------- Consent ----------
 function ensureConsent() {
     build();
     if (store.get('consent', 'no') === 'yes') return Promise.resolve(true);
     return new Promise((resolve) => {
-        show('gbn-consent', true);
+        show('gbn-consent', true); $('gbn-agree').focus();
         const done = (ok) => { show('gbn-consent', false); if (ok) store.set('consent', 'yes'); resolve(ok); };
         $('gbn-agree').onclick = () => done(true);
         $('gbn-decline').onclick = () => done(false);
@@ -113,7 +152,7 @@ function ensureConsent() {
 function begin() {
     build();
     clearInterval(st.tickTimer);
-    Object.assign(st, { phase: 'baseline', startedAt: Date.now(), baseline: null, samples: [], recent: [], lastReadingAt: 0, elevatedSince: null, lastBreak: Date.now(), snoozeUntil: 0 });
+    Object.assign(st, { phase: 'baseline', startedAt: Date.now(), baseline: null, samples: [], recent: [], lastReadingAt: 0, elevatedSince: null, lastBreak: Date.now(), snoozeUntil: 0, stats: newStats() });
     show('gbn-chip', true); $('gbn-pause').disabled = false; $('gbn-pause').textContent = 'Pause monitoring';
     st.tickTimer = setInterval(tick, 1000); tick();
 }
@@ -121,8 +160,18 @@ function begin() {
 function end() {
     clearInterval(st.tickTimer); clearInterval(st.simTimer); st.simTimer = null; st.sim = false;
     if (!$('gbn-panel')) return;
-    st.phase = 'idle'; hideNudge(); show('gbn-chip', false); $('gbn-pause').disabled = true;
+    const was = st.phase !== 'idle', s = st.stats;
+    st.phase = 'idle'; st.stats = null; hideNudge(); show('gbn-chip', false); $('gbn-pause').disabled = true;
     setStatus('Not running.');
+    if (was && s && Date.now() - s.started >= 20000) showSummary(s);
+}
+
+function showSummary(s) {
+    const mins = Math.max(1, Math.round((Date.now() - s.started) / 60000));
+    $('gbn-sum-body').textContent = 'Session length: about ' + mins + ' min. ' + (st.baseline ? 'Your usual breathing: ' + st.baseline.toFixed(0) + '/min. ' : '') +
+        'Nudges: ' + s.nudges + ' (' + s.tension + ' from your breathing, ' + s.timer + ' from the timer). Breaks taken: ' + s.breaks + '. Snoozed: ' + s.snoozes +
+        '. Times you settled during a break: ' + s.settled + (s.settleSecs.length ? ' (about ' + Math.round(mean(s.settleSecs)) + ' seconds on average to settle)' : '') + '. Nothing from this session was saved.';
+    show('gbn-summary', true); $('gbn-sum-close').focus();
 }
 
 function onBreathing(v) {
@@ -136,12 +185,8 @@ function tick() {
     const now = Date.now();
     if (st.phase === 'baseline') {
         const left = Math.max(0, Math.ceil((CFG.baselineMs - (now - st.startedAt)) / 1000));
-        if (left === 0 && st.samples.length >= CFG.minBaselineSamples) {
-            st.baseline = median(st.samples); st.phase = 'monitoring'; st.lastBreak = now;
-        } else {
-            setStatus(left > 0 ? `Learning your usual breathing… ${left}s. Sit comfortably.` : 'Still waiting for a steady reading. Check your lighting and face the camera.');
-            return;
-        }
+        if (left === 0 && st.samples.length >= CFG.minBaselineSamples) { st.baseline = median(st.samples); st.phase = 'monitoring'; st.lastBreak = now; }
+        else { setStatus(left > 0 ? 'Learning your usual breathing… ' + left + 's. Sit comfortably.' : 'Still waiting for a steady reading. Check your lighting and face the camera.'); return; }
     }
     if (st.phase !== 'monitoring') return;
     const fresh = now - st.lastReadingAt < CFG.staleMs && st.recent.length > 0;
@@ -149,26 +194,67 @@ function tick() {
     const elevated = fresh && avg > st.baseline * (1 + SENS[st.sens]) && avg - st.baseline >= CFG.minAbsRise;
     if (elevated) { if (st.elevatedSince === null) st.elevatedSince = now; } else st.elevatedSince = null;
     const minsToTimer = Math.max(0, Math.ceil((CFG.timerMs - (now - st.lastBreak)) / 60000));
-    setStatus(fresh ? `Monitoring. Usual ${st.baseline.toFixed(0)}/min, now ${avg.toFixed(0)}/min. Next scheduled break in ${minsToTimer} min.` : 'Waiting for a steady reading…');
+    setStatus(fresh ? 'Monitoring. Usual ' + st.baseline.toFixed(0) + '/min, now ' + avg.toFixed(0) + '/min. Next scheduled break in ' + minsToTimer + ' min.' : 'Waiting for a steady reading…');
+    if (st.nudgeOpen && fresh) liveFeedback(now, avg);
     if (now < st.snoozeUntil || st.nudgeOpen) return;
     if (st.elevatedSince !== null && now - st.elevatedSince >= CFG.elevatedMs) showNudge('tension');
     else if (now - st.lastBreak >= CFG.timerMs) showNudge('timer');
 }
 
-// ---------- Nudge ----------
+// ---------- Nudge: adaptive pacer with live feedback ----------
+function liveFeedback(now, avg) {
+    st.trace.push(avg); if (st.trace.length > 120) st.trace.shift(); drawTrace();
+    if (!st.settled) {
+        if (avg - st.baseline <= 1) {
+            st.settledSince = st.settledSince || now;
+            if (now - st.settledSince >= CFG.settleMs) { st.settled = true; st.stats.settled++; st.stats.settleSecs.push(Math.round((now - st.nudgeAt) / 1000)); st.liveAt = 0; chime(); say('You have settled back toward your usual breathing. Nice work.'); }
+        } else st.settledSince = null;
+    }
+    if (now - st.liveAt >= 5000 || st.liveAt === 0) {   // update at most every 5 seconds so screen readers are not flooded
+        st.liveAt = now;
+        $('gbn-live').textContent = 'Your breathing now: ' + avg.toFixed(0) + '/min. Your usual: ' + st.baseline.toFixed(0) + '/min.' + (st.settled ? ' You’ve settled. Nice work.' : '');
+    }
+}
+
+function setCue(inhale) { $('gbn-cue').textContent = inhale ? 'Breathe in' : 'Breathe out'; if (pc.cues++ < 8) say(inhale ? 'In' : 'Out'); }
+
+function frame(ts) {
+    if (!st.nudgeOpen) return;
+    const dt = pc.last ? ts - pc.last : 0; pc.last = ts;
+    const reduced = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
+    pc.cycle = reduced ? 10000 : Math.min(10000, pc.c0 + (Date.now() - pc.t0) * 0.07);   // eases toward a slow 10-second breath
+    pc.phase = (pc.phase + dt / pc.cycle) % 1;
+    const inhale = pc.phase < 0.4;
+    const x = inhale ? pc.phase / 0.4 : 1 - (pc.phase - 0.4) / 0.6;
+    $('gbn-circle').style.transform = 'scale(' + (0.55 + 0.45 * (0.5 - 0.5 * Math.cos(Math.PI * x))).toFixed(3) + ')';
+    if (inhale !== pc.inhale) { pc.inhale = inhale; setCue(inhale); }
+    pc.raf = requestAnimationFrame(frame);
+}
+
 function showNudge(reason) {
-    st.nudgeOpen = true;
-    $('gbn-msg').textContent = reason === 'tension'
+    st.nudgeOpen = true; st.settledSince = null; st.settled = false; st.liveAt = 0; st.nudgeAt = Date.now(); st.trace = [];
+    st.stats.nudges++; st.stats[reason]++;
+    const msg = reason === 'tension'
         ? 'Your breathing has been faster than usual for a little while. A short breather might feel good.'
         : 'You’ve been at it for a while. Stand up, stretch, and rest your eyes.';
-    show('gbn-overlay', true);
-    const t0 = Date.now();
-    clearInterval(st.breathTimer);
-    st.breathTimer = setInterval(() => { $('gbn-cue').textContent = (Date.now() - t0) % 10000 < 4000 ? 'Breathe in' : 'Breathe out'; }, 250);
+    $('gbn-msg').textContent = msg; $('gbn-live').textContent = ''; $('gbn-cue').textContent = 'Breathe in';
+    st.returnFocus = document.activeElement;
+    show('gbn-overlay', true); $('gbn-dismiss').focus();
+    const rate = st.recent.length ? mean(st.recent) : (st.baseline || 15);
+    Object.assign(pc, { c0: clamp(60000 / rate, 3000, 6000), t0: Date.now(), last: 0, phase: 0, inhale: true, cues: 0 });   // start near the user's own pace
+    cancelAnimationFrame(pc.raf); pc.raf = requestAnimationFrame(frame);
+    chime(); say(msg + ' Breathe along with the circle.');
 }
-function hideNudge() { st.nudgeOpen = false; clearInterval(st.breathTimer); if ($('gbn-overlay')) show('gbn-overlay', false); }
-function dismiss() { hideNudge(); st.elevatedSince = null; st.recent = []; st.lastBreak = Date.now(); }
-function snooze() { hideNudge(); st.elevatedSince = null; st.snoozeUntil = Date.now() + CFG.snoozeMs; }
+
+function hideNudge() {
+    st.nudgeOpen = false; cancelAnimationFrame(pc.raf);
+    try { speechSynthesis.cancel(); } catch { /* speech unavailable */ }
+    if ($('gbn-overlay')) show('gbn-overlay', false);
+    if (st.returnFocus && st.returnFocus.focus) { try { st.returnFocus.focus(); } catch { /* element gone */ } st.returnFocus = null; }
+}
+function dismiss() { if (st.stats) st.stats.breaks++; hideNudge(); st.elevatedSince = null; st.recent = []; st.lastBreak = Date.now(); }
+function snooze() { if (st.stats) st.stats.snoozes++; hideNudge(); st.elevatedSince = null; st.snoozeUntil = Date.now() + CFG.snoozeMs; }
+
 function togglePause() {
     if (st.phase === 'paused') {
         st.phase = st.prevPhase; st.elevatedSince = null; st.recent = []; st.lastBreak = Date.now();
@@ -188,7 +274,26 @@ async function startSim() {
     if (!(await ensureConsent())) return;
     st.sim = true; st.tense = false; begin();
     $('gbn-chip').querySelector('span').textContent = 'Simulation (no camera)';
-    st.simTimer = setInterval(() => onBreathing((st.tense ? 23 : 15) + (Math.random() * 2 - 1)), 1000);
+    // In simulation, tension fades once the breathing circle has been running a while, so the live feedback can be demonstrated.
+    st.simTimer = setInterval(() => {
+        if (st.tense && st.nudgeOpen && Date.now() - pc.t0 > 20000) st.tense = false;
+        onBreathing((st.tense ? 23 : 15) + (Math.random() * 2 - 1));
+    }, 1000);
+}
+
+function drawTrace() {
+    const c = $('gbn-trace'); if (!c || !st.trace || !st.trace.length || st.baseline == null) return;
+    const g = c.getContext('2d'), w = c.width, h = c.height, pad = 10, hc = flag('hc', '0');
+    const line = hc ? '#fff' : '#ffd9c2', ref = hc ? '#fff' : '#9fb0ff';
+    const all = st.trace.concat([st.baseline]), lo = Math.min(...all) - 1, hi = Math.max(...all) + 1;
+    const y = (v) => h - pad - ((v - lo) / (hi - lo)) * (h - 2 * pad);
+    g.clearRect(0, 0, w, h);
+    g.strokeStyle = ref; g.lineWidth = 1.5; g.setLineDash([5, 5]); g.beginPath(); g.moveTo(0, y(st.baseline)); g.lineTo(w, y(st.baseline)); g.stroke(); g.setLineDash([]);
+    g.fillStyle = ref; g.font = '12px "Segoe UI", sans-serif'; g.fillText('your usual', 6, y(st.baseline) - 5);
+    g.strokeStyle = line; g.lineWidth = 2.5; g.beginPath();
+    const n = Math.max(st.trace.length - 1, 20);
+    st.trace.forEach((v, i) => { const x = pad + (i / n) * (w - 2 * pad); if (i) g.lineTo(x, y(v)); else g.moveTo(x, y(v)); });
+    g.stroke();
 }
 
 module.exports = { ensureConsent, onStart() { if (!st.sim) { build(); $('gbn-chip').querySelector('span').textContent = 'Camera on'; begin(); } }, onBreathing, onStop: end };

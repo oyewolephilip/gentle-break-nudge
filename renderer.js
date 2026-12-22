@@ -387,6 +387,7 @@ async function startMeasurement() {
             video: { width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: 30 } },
             audio: false,
         });
+        await tuneExposure2(lowRes);
         sdk.useMediaStream(lowRes);
         { const st = lowRes.getVideoTracks()[0].getSettings(); document.title = 'cam ' + st.width + 'x' + st.height + ' @ ' + st.frameRate + 'fps'; }
         activeStream = lowRes;
@@ -417,7 +418,7 @@ async function stopMeasurement() {
     // The SDK released the camera inside stop() — drop the local preview
     // reference too. The next Start will re-acquire and refire
     // 'streamAvailable'.
-    if (activeStream) activeStream.getTracks().forEach(t => t.stop());
+    if (activeStream) { for (const t of activeStream.getVideoTracks()) { try { await t.applyConstraints({ advanced: [{ exposureMode: 'continuous' }] }); } catch { /* not supported */ } try { if (activeStream.__b0 != null) await t.applyConstraints({ advanced: [{ brightness: activeStream.__b0 }] }); } catch { /* not supported */ } } activeStream.getTracks().forEach(t => t.stop()); }
     activeStream = null;
     els.preview.srcObject = null;
     // Destroy the SDK so the next Start picks up any toggle changes —
@@ -464,4 +465,40 @@ window.addEventListener('beforeunload', () => {
 });
 
 // fps probe: shows frames actually delivered in the window title
-(function () { const v = els.preview; if (!v || !v.requestVideoFrameCallback) return; let n = 0, t0 = performance.now(); const cb = (now) => { n++; if (now - t0 >= 1000) { document.title = 'delivered ' + n + ' fps'; n = 0; t0 = now; } v.requestVideoFrameCallback(cb); }; v.requestVideoFrameCallback(cb); })();
+(function () { const v = els.preview; if (!v || !v.requestVideoFrameCallback) return; const hint = document.createElement('div'); hint.style.cssText = 'position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:9400;padding:8px 14px;border-radius:10px;background:#5a3a14;color:#ffe9c7;font:14px Segoe UI,sans-serif;display:none'; document.body.appendChild(hint); let hintTimer = null; let n = 0, t0 = performance.now(); const cb = (now) => { n++; if (now - t0 >= 1000) { document.title = 'delivered ' + n + ' fps'; hint.textContent = 'Camera is running slowly (' + n + ' fps). Face a lamp or window, and avoid a bright window behind you.'; hint.style.display = n < 24 ? 'block' : 'none'; clearTimeout(hintTimer); hintTimer = setTimeout(() => { hint.style.display = 'none'; }, 3000); n = 0; t0 = now; } v.requestVideoFrameCallback(cb); }; v.requestVideoFrameCallback(cb); })();
+
+// Webcams often halve their frame rate in dim rooms. A short manual exposure keeps it near 30 fps.
+// Value is in units of 100 microseconds. Keep it at or below 300 so 30 fps is still possible.
+const EXPOSURE_100US = 320;
+async function tuneExposure(stream) {
+  try {
+    const t = stream.getVideoTracks()[0];
+    const c = t.getCapabilities ? t.getCapabilities() : {};
+    if (!(c.exposureMode && c.exposureMode.includes('manual') && c.exposureTime)) return;
+    const e = Math.min(c.exposureTime.max, Math.max(c.exposureTime.min, EXPOSURE_100US));
+    await t.applyConstraints({ advanced: [{ exposureMode: 'manual', exposureTime: e }] });
+    console.log('[sample] manual exposure', e);
+    if (c.brightness) { stream.__b0 = t.getSettings().brightness; const b = c.brightness.min + (c.brightness.max - c.brightness.min) * 0.8; try { await t.applyConstraints({ advanced: [{ brightness: b }] }); console.log('[sample] brightness', b); } catch { /* not supported */ } }
+  } catch (err) { console.warn('[sample] exposure tuning skipped:', err.name); }
+}
+
+// Adaptive exposure: only shorten the exposure when the camera is delivering too few frames.
+async function measureFps(stream, ms) {
+  const v = document.createElement('video'); v.muted = true; v.srcObject = stream;
+  if (!v.requestVideoFrameCallback) return 30;
+  try { await v.play(); } catch { return 30; }
+  return await new Promise((res) => { let n = 0, t0 = 0; const cb = (now) => { if (!t0) t0 = now; n++; if (now - t0 >= ms) { v.pause(); v.srcObject = null; res(n / ((now - t0) / 1000)); } else v.requestVideoFrameCallback(cb); }; v.requestVideoFrameCallback(cb); });
+}
+async function tuneExposure2(stream) {
+  try {
+    const t = stream.getVideoTracks()[0];
+    const c = t.getCapabilities ? t.getCapabilities() : {};
+    if (!(c.exposureMode && c.exposureMode.includes('manual') && c.exposureTime)) return;
+    const fps = await measureFps(stream, 2000);
+    console.log('[sample] camera fps before tuning', fps.toFixed(1));
+    if (fps >= 26) return;
+    const e = Math.min(c.exposureTime.max, Math.max(c.exposureTime.min, 250));
+    await t.applyConstraints({ advanced: [{ exposureMode: 'manual', exposureTime: e }] });
+    console.log('[sample] manual exposure', e);
+  } catch (err) { console.warn('[sample] exposure tuning skipped:', err.name); }
+}
