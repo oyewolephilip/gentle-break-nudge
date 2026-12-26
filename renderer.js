@@ -264,6 +264,7 @@ function handleMetrics(metrics) {
     const br = lastValue(metrics.breathing?.rate);
     if (br != null) els.readoutBreathing.textContent = br.toFixed(0);
     if (br != null) Nudge.onBreathing(br);
+    Nudge.onTrace(metrics.breathing?.upperTrace);
     const pr = lastValue(metrics.cardio?.pulseRate);
     if (pr != null) els.readoutPulse.textContent = pr.toFixed(0);
 }

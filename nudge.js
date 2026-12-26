@@ -88,7 +88,7 @@ function build() {
   <button class="gbn-btn" id="gbn-pause" disabled>Pause monitoring</button><br>
   <button id="gbn-link">Withdraw camera consent</button></div>
 <div id="gbn-overlay" role="dialog" aria-modal="true" aria-label="Time for a short break"><div id="gbn-circle"></div><div id="gbn-cue" aria-hidden="true">Breathe in</div>
-  <p id="gbn-msg" aria-live="polite"></p><p id="gbn-live" aria-live="polite"></p><canvas id="gbn-trace" width="420" height="90" style="max-width:90%;margin:0 0 12px" role="img" aria-label="Your breathing rate during this break, compared with your usual rate"></canvas>
+  <p id="gbn-msg" aria-live="polite"></p><p id="gbn-live" aria-live="polite"></p><canvas id="gbn-trace" width="420" height="90" style="max-width:90%;margin:0 0 12px" role="img" aria-label="Your breathing rate during this break, compared with your usual rate"></canvas><canvas id="gbn-wave" width="420" height="90" style="max-width:90%;margin:0 0 12px" role="img" aria-label="Your live breathing wave next to the guide circle"></canvas>
   <div class="gbn-row"><button class="gbn-btn gbn-primary" id="gbn-dismiss">I’m taking a break</button>
   <button class="gbn-btn" id="gbn-snooze">Snooze 5 min</button><button class="gbn-btn" id="gbn-pause2">Pause monitoring</button>
   <select id="gbn-sens2" class="gbn-btn" aria-label="Sensitivity"><option value="low">Low sensitivity</option><option value="medium">Medium sensitivity</option><option value="high">High sensitivity</option></select></div></div>
@@ -158,7 +158,7 @@ function begin() {
 }
 
 function end() {
-    clearInterval(st.tickTimer); clearInterval(st.simTimer); st.simTimer = null; st.sim = false;
+    clearInterval(st.tickTimer); clearInterval(st.simTimer); st.simTimer = null; clearInterval(st.simTimer2); st.sim = false;
     if (!$('gbn-panel')) return;
     const was = st.phase !== 'idle', s = st.stats;
     st.phase = 'idle'; st.stats = null; hideNudge(); show('gbn-chip', false); $('gbn-pause').disabled = true;
@@ -212,7 +212,7 @@ function liveFeedback(now, avg) {
     }
     if (now - st.liveAt >= 5000 || st.liveAt === 0) {   // update at most every 5 seconds so screen readers are not flooded
         st.liveAt = now;
-        $('gbn-live').textContent = 'Your breathing now: ' + avg.toFixed(0) + '/min. Your usual: ' + st.baseline.toFixed(0) + '/min.' + (st.settled ? ' You’ve settled. Nice work.' : '');
+        $('gbn-live').textContent = 'Your breathing now: ' + avg.toFixed(0) + '/min. Your usual: ' + st.baseline.toFixed(0) + '/min. Guide pace: ' + (60000 / pc.cycle).toFixed(0) + '/min.' + (st.settled ? ' You’ve settled. Nice work.' : '');
     }
 }
 
@@ -228,11 +228,12 @@ function frame(ts) {
     const x = inhale ? pc.phase / 0.4 : 1 - (pc.phase - 0.4) / 0.6;
     $('gbn-circle').style.transform = 'scale(' + (0.55 + 0.45 * (0.5 - 0.5 * Math.cos(Math.PI * x))).toFixed(3) + ')';
     if (inhale !== pc.inhale) { pc.inhale = inhale; setCue(inhale); }
+    if (ts - (pc.drawAt || 0) > 80) { pc.drawAt = ts; drawWave(); }
     pc.raf = requestAnimationFrame(frame);
 }
 
 function showNudge(reason) {
-    st.nudgeOpen = true; st.settledSince = null; st.settled = false; st.liveAt = 0; st.nudgeAt = Date.now(); st.trace = [];
+    st.nudgeOpen = true; st.settledSince = null; st.settled = false; st.liveAt = 0; st.nudgeAt = Date.now(); st.trace = []; guideHist.length = 0;
     st.stats.nudges++; st.stats[reason]++;
     const msg = reason === 'tension'
         ? 'Your breathing has been faster than usual for a little while. A short breather might feel good.'
@@ -274,11 +275,35 @@ async function startSim() {
     if (!(await ensureConsent())) return;
     st.sim = true; st.tense = false; begin();
     $('gbn-chip').querySelector('span').textContent = 'Simulation (no camera)';
+    st.simTimer2 = setInterval(() => { const t = Date.now(), rt = st.tense ? 23 : 15; onTrace([{ timestamp: t * 1000, value: Math.sin(2 * Math.PI * (t / 60000) * rt) }]); }, 100);
     // In simulation, tension fades once the breathing circle has been running a while, so the live feedback can be demonstrated.
     st.simTimer = setInterval(() => {
         if (st.tense && st.nudgeOpen && Date.now() - pc.t0 > 20000) st.tense = false;
         onBreathing((st.tense ? 23 : 15) + (Math.random() * 2 - 1));
     }, 1000);
+}
+
+const wave = [], guideHist = [];
+const tsNum = (x) => (x == null ? 0 : typeof x === 'number' ? x : typeof x === 'bigint' ? Number(x) : typeof x.toNumber === 'function' ? x.toNumber() : Number(x));
+function onTrace(arr) {
+    if (st.phase === 'idle' || !arr || !arr.length) return;
+    const now = Date.now(), last = tsNum(arr[arr.length - 1].timestamp);
+    for (const m of arr) wave.push({ t: now - (last - tsNum(m.timestamp)) / 1000, v: m.value });
+    const cut = now - 14000; while (wave.length && wave[0].t < cut) wave.shift();
+}
+function drawWave() {
+    const c = $('gbn-wave'); if (!c) return;
+    const g = c.getContext('2d'), w = c.width, h = c.height, pad = 10, now = Date.now(), span = 12000, hc = flag('hc', '0');
+    g.clearRect(0, 0, w, h);
+    const x = (t) => pad + ((t - (now - span)) / span) * (w - 2 * pad);
+    const sc = parseFloat(($('gbn-circle').style.transform || '').replace(/[^0-9.]/g, '')) || 0.55;
+    guideHist.push({ t: now, v: (sc - 0.55) / 0.45 });
+    while (guideHist.length && guideHist[0].t < now - span) guideHist.shift();
+    const line = (pts, col, wd, norm) => { if (pts.length < 2) return; g.strokeStyle = col; g.lineWidth = wd; g.beginPath(); pts.forEach((p, i) => { const X = x(p.t), Y = h - pad - norm(p.v) * (h - 2 * pad); if (i) g.lineTo(X, Y); else g.moveTo(X, Y); }); g.stroke(); };
+    line(guideHist, hc ? '#fff' : '#9fb0ff', 2, (v) => v);
+    const vis = wave.filter((p) => p.t > now - span);
+    if (vis.length > 1) { let lo = Infinity, hi = -Infinity; for (const p of vis) { lo = Math.min(lo, p.v); hi = Math.max(hi, p.v); } if (hi > lo) line(vis, hc ? '#fff' : '#ffd9c2', 2.5, (v) => (v - lo) / (hi - lo)); }
+    g.font = '12px "Segoe UI", sans-serif'; g.fillStyle = hc ? '#fff' : '#9fb0ff'; g.fillText('guide', 6, 14); g.fillStyle = hc ? '#fff' : '#ffd9c2'; g.fillText('your breathing', 52, 14);
 }
 
 function drawTrace() {
@@ -296,4 +321,7 @@ function drawTrace() {
     g.stroke();
 }
 
-module.exports = { ensureConsent, onStart() { if (!st.sim) { build(); $('gbn-chip').querySelector('span').textContent = 'Camera on'; begin(); } }, onBreathing, onStop: end };
+module.exports = { onTrace, ensureConsent, onStart() { if (!st.sim) { build(); $('gbn-chip').querySelector('span').textContent = 'Camera on'; begin(); } }, onBreathing, onStop: end };
+
+// build on load, so the shortcuts and the settings pill exist before Start is pressed
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', build); else build();
