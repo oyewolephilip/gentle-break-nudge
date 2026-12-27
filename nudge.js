@@ -84,10 +84,11 @@ function build() {
   <label>Sensitivity <select id="gbn-sens" aria-label="Sensitivity"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select></label>
   <label><span>Voice guide</span><input type="checkbox" id="gbn-voice"></label>
   <label><span>Soft chime</span><input type="checkbox" id="gbn-chime"></label>
+  <label><span>Night sounds (garden)</span><input type="checkbox" id="gbn-night"></label>
   <label><span>High contrast, larger text</span><input type="checkbox" id="gbn-hc"></label>
   <button class="gbn-btn" id="gbn-pause" disabled>Pause monitoring</button><br>
   <button id="gbn-link">Withdraw camera consent</button></div>
-<div id="gbn-overlay" role="dialog" aria-modal="true" aria-label="Time for a short break"><div id="gbn-circle"></div><div id="gbn-cue" aria-hidden="true">Breathe in</div>
+<div id="gbn-overlay" role="dialog" aria-modal="true" aria-label="Time for a short break"><div class="gbn-row" id="gbn-mode" style="margin-bottom:10px"><button class="gbn-btn" id="gbn-m-circle" aria-pressed="true">Circle</button><button class="gbn-btn" id="gbn-m-garden" aria-pressed="false">Garden</button></div><canvas id="gbn-garden" width="520" height="240" style="display:none;max-width:92%;border-radius:16px;margin-bottom:6px" role="img" aria-label="Night garden with 0 flowers"></canvas><div id="gbn-circle"></div><div id="gbn-cue" aria-hidden="true">Breathe in</div>
   <p id="gbn-msg" aria-live="polite"></p><p id="gbn-live" aria-live="polite"></p><canvas id="gbn-trace" width="420" height="90" style="max-width:90%;margin:0 0 12px" role="img" aria-label="Your breathing rate during this break, compared with your usual rate"></canvas><canvas id="gbn-wave" width="420" height="90" style="max-width:90%;margin:0 0 12px" role="img" aria-label="Your live breathing wave next to the guide circle"></canvas>
   <div class="gbn-row"><button class="gbn-btn gbn-primary" id="gbn-dismiss">I’m taking a break</button>
   <button class="gbn-btn" id="gbn-snooze">Snooze 5 min</button><button class="gbn-btn" id="gbn-pause2">Pause monitoring</button>
@@ -101,7 +102,7 @@ function build() {
   <div class="gbn-row"><button class="gbn-btn gbn-primary" id="gbn-sum-close">Close</button></div></div>`;
     document.body.appendChild(root);
     for (const id of ['gbn-sens', 'gbn-sens2']) { $(id).value = st.sens; $(id).addEventListener('change', (e) => setSens(e.target.value)); }
-    for (const [id, key, def] of [['gbn-voice', 'voice', '0'], ['gbn-chime', 'chime', '1'], ['gbn-hc', 'hc', '0']]) {
+    for (const [id, key, def] of [['gbn-voice', 'voice', '0'], ['gbn-chime', 'chime', '1'], ['gbn-hc', 'hc', '0'], ['gbn-night', 'night', '0']]) {
         $(id).checked = flag(key, def);
         $(id).addEventListener('change', (e) => { store.set(key, e.target.checked ? '1' : '0'); applyContrast(); });
     }
@@ -112,6 +113,8 @@ function build() {
     $('gbn-pause').addEventListener('click', togglePause);
     $('gbn-pause2').addEventListener('click', togglePause);
     $('gbn-dismiss').addEventListener('click', dismiss);
+    $('gbn-m-circle').addEventListener('click', () => setMode('circle'));
+    $('gbn-m-garden').addEventListener('click', () => setMode('garden'));
     $('gbn-snooze').addEventListener('click', snooze);
     $('gbn-sum-close').addEventListener('click', () => show('gbn-summary', false));
     $('gbn-chip-stop').addEventListener('click', () => { if (st.sim) end(); else { const b = $('btn-stop'); if (b) b.click(); end(); } });
@@ -172,7 +175,7 @@ function showSummary(s) {
     const mins = Math.max(1, Math.round((Date.now() - s.started) / 60000));
     $('gbn-sum-body').textContent = 'Session length: about ' + mins + ' min. ' + (st.baseline ? 'Your usual breathing: ' + st.baseline.toFixed(0) + '/min. ' : '') +
         'Nudges: ' + s.nudges + ' (' + s.tension + ' from your breathing, ' + s.timer + ' from the timer). Breaks taken: ' + s.breaks + '. Snoozed: ' + s.snoozes +
-        '. Times you settled during a break: ' + s.settled + (s.settleSecs.length ? ' (about ' + Math.round(mean(s.settleSecs)) + ' seconds on average to settle)' : '') + '. Nothing from this session was saved.';
+        '. Flowers grown: ' + (s.blooms || 0) + '. Times you settled during a break: ' + s.settled + (s.settleSecs.length ? ' (about ' + Math.round(mean(s.settleSecs)) + ' seconds on average to settle)' : '') + '. Nothing from this session was saved.';
     show('gbn-summary', true); $('gbn-sum-close').focus();
 }
 
@@ -209,7 +212,7 @@ function liveFeedback(now, avg) {
     if (!st.settled) {
         if (avg - st.baseline <= 1) {
             st.settledSince = st.settledSince || now;
-            if (now - st.settledSince >= CFG.settleMs) { st.settled = true; st.stats.settled++; st.stats.settleSecs.push(Math.round((now - st.nudgeAt) / 1000)); st.liveAt = 0; chime(); say('You have settled back toward your usual breathing. Nice work.'); }
+            if (now - st.settledSince >= CFG.settleMs) { st.settled = true; st.stats.settled++; st.stats.settleSecs.push(Math.round((now - st.nudgeAt) / 1000)); st.liveAt = 0; chime(); say('You have settled back toward your usual breathing. Nice work.'); gardenEnd(now); }
         } else st.settledSince = null;
     }
     if (now - st.liveAt >= 5000 || st.liveAt === 0) {   // update at most every 5 seconds so screen readers are not flooded
@@ -225,11 +228,12 @@ function frame(ts) {
     const dt = pc.last ? ts - pc.last : 0; pc.last = ts;
     const reduced = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
     pc.cycle = reduced ? 10000 : Math.min(10000, pc.c0 + (Date.now() - pc.t0) * 0.07);   // eases toward a slow 10-second breath
-    pc.phase = (pc.phase + dt / pc.cycle) % 1;
+    const prevPh = pc.phase; pc.phase = (pc.phase + dt / pc.cycle) % 1; if (pc.phase < prevPh) onCycle();
     const inhale = pc.phase < 0.4;
     const x = inhale ? pc.phase / 0.4 : 1 - (pc.phase - 0.4) / 0.6;
     $('gbn-circle').style.transform = 'scale(' + (0.55 + 0.45 * (0.5 - 0.5 * Math.cos(Math.PI * x))).toFixed(3) + ')';
     if (inhale !== pc.inhale) { pc.inhale = inhale; setCue(inhale); }
+    if (st.mode === 'garden' && ts - (pc.gAt || 0) > 50) { pc.gAt = ts; drawGarden(); }
     if (ts - (pc.drawAt || 0) > 80) { pc.drawAt = ts; drawWave(); }
     pc.raf = requestAnimationFrame(frame);
 }
@@ -240,9 +244,9 @@ function showNudge(reason) {
     const msg = reason === 'tension'
         ? 'Your breathing has been faster than usual for a little while. A short breather might feel good.'
         : 'You’ve been at it for a while. Stand up, stretch, and rest your eyes.';
-    $('gbn-msg').textContent = msg; $('gbn-live').textContent = ''; $('gbn-cue').textContent = 'Breathe in';
+    $('gbn-msg').textContent = msg; $('gbn-live').textContent = ''; $('gbn-cue').textContent = 'Breathe in'; $('gbn-dismiss').textContent = 'I\u2019m taking a break'; G.flowers.length = 0; clearTimeout(st.endTimer);
     st.returnFocus = document.activeElement;
-    show('gbn-overlay', true); $('gbn-dismiss').focus();
+    show('gbn-overlay', true); setMode(st.mode); $('gbn-dismiss').focus();
     const rate = st.recent.length ? mean(st.recent) : (st.baseline || 15);
     Object.assign(pc, { c0: clamp(60000 / rate, 3000, 6000), t0: Date.now(), last: 0, phase: 0, inhale: true, cues: 0 });   // start near the user's own pace
     cancelAnimationFrame(pc.raf); pc.raf = requestAnimationFrame(frame);
@@ -250,7 +254,7 @@ function showNudge(reason) {
 }
 
 function hideNudge() {
-    st.nudgeOpen = false; cancelAnimationFrame(pc.raf);
+    st.nudgeOpen = false; cancelAnimationFrame(pc.raf); clearTimeout(st.endTimer); nightSound(false);
     try { speechSynthesis.cancel(); } catch { /* speech unavailable */ }
     if ($('gbn-overlay')) show('gbn-overlay', false);
     if (st.returnFocus && st.returnFocus.focus) { try { st.returnFocus.focus(); } catch { /* element gone */ } st.returnFocus = null; }
@@ -270,6 +274,69 @@ function togglePause() {
     }
 }
 
+st.mode = store.get('mode', 'circle') === 'garden' ? 'garden' : 'circle';
+const G = { flowers: [], pulse: 0, pulseAt: 0, flies: [] };
+const FLOWER_COLS = ['#ff9ec4', '#ffd27a', '#b9a6ff', '#8fe0c0', '#ff8f8f'];
+for (let i = 0; i < 14; i++) G.flies.push({ x: 20 + Math.random() * 480, y: 40 + Math.random() * 130, s: 0.7 + Math.random() * 0.6, o: Math.random() * 6.28, b: 0.6 + Math.random() * 0.4 });
+let night = null;
+function nightSound(on) {
+    try {
+        if (!on) { if (night) { const k = night; night = null; k.g.gain.setTargetAtTime(0, actx.currentTime, 0.3); setTimeout(() => { try { k.o.stop(); k.l.stop(); } catch (e) { /* already stopped */ } }, 1500); } return; }
+        if (!flag('night', '0') || night) return;
+        actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+        const o = actx.createOscillator(), l = actx.createOscillator(), lg = actx.createGain(), g = actx.createGain();
+        o.type = 'sine'; o.frequency.value = 4300; l.type = 'square'; l.frequency.value = 7; lg.gain.value = 0.02; g.gain.value = 0.0001;
+        l.connect(lg); lg.connect(g.gain); o.connect(g); g.connect(actx.destination);
+        o.start(); l.start(); g.gain.setTargetAtTime(0.02, actx.currentTime, 0.5); night = { o, l, g };
+    } catch (e) { /* audio unavailable */ }
+}
+function onPulse(v) { if (Number.isFinite(v) && v > 30 && v < 200) { G.pulse = v; G.pulseAt = Date.now(); } }
+function setMode(m) {
+    st.mode = m; store.set('mode', m);
+    $('gbn-circle').style.display = m === 'garden' ? 'none' : 'block';
+    $('gbn-garden').style.display = m === 'garden' ? 'block' : 'none';
+    $('gbn-m-circle').setAttribute('aria-pressed', String(m === 'circle')); $('gbn-m-garden').setAttribute('aria-pressed', String(m === 'garden'));
+    nightSound(m === 'garden' && st.nudgeOpen);
+}
+function onCycle() {
+    if (st.mode !== 'garden' || !st.recent.length || G.flowers.length >= 10) return;
+    const guide = 60000 / pc.cycle, avg = mean(st.recent);
+    if (avg <= guide + 3) {
+        G.flowers.push({ t: Date.now(), slot: G.flowers.length, col: FLOWER_COLS[G.flowers.length % FLOWER_COLS.length] });
+        if (st.stats) st.stats.blooms = (st.stats.blooms || 0) + 1;
+        $('gbn-garden').setAttribute('aria-label', 'Night garden with ' + G.flowers.length + ' flowers');
+    }
+}
+function gardenEnd(now) {
+    if (st.mode !== 'garden') return;
+    $('gbn-msg').textContent = 'You settled in about ' + Math.round((now - st.nudgeAt) / 1000) + ' seconds and grew ' + G.flowers.length + ' flowers. Take a moment, then carry on.';
+    $('gbn-dismiss').textContent = 'Done';
+    clearTimeout(st.endTimer); st.endTimer = setTimeout(() => { if (st.nudgeOpen && st.settled) dismiss(); }, 20000);
+}
+function drawGarden() {
+    const c = $('gbn-garden'); if (!c) return;
+    const g = c.getContext('2d'), w = c.width, h = c.height, now = Date.now(), hc = flag('hc', '0');
+    const tm = (window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches) ? 0.25 : 1;
+    g.fillStyle = hc ? '#000' : '#0b1230'; g.fillRect(0, 0, w, h);
+    g.fillStyle = hc ? '#fff' : '#f4efe0'; g.beginPath(); g.arc(w - 60, 44, 20, 0, 7); g.fill();
+    g.fillStyle = hc ? '#222' : '#16213f'; g.fillRect(0, h - 34, w, 34);
+    for (const f of G.flowers) {
+        const x = 36 + f.slot * ((w - 72) / 9), k = Math.min(1, (now - f.t) / 1800), e = 1 - Math.pow(1 - k, 3), top = h - 34 - 90 * e;
+        g.strokeStyle = hc ? '#fff' : '#4f8f6a'; g.lineWidth = 3; g.beginPath(); g.moveTo(x, h - 34); g.lineTo(x, top); g.stroke();
+        g.fillStyle = hc ? '#fff' : f.col;
+        for (let i = 0; i < 6; i++) { const a = i * Math.PI / 3; g.beginPath(); g.arc(x + Math.cos(a) * 11 * e, top + Math.sin(a) * 11 * e, 7 * e, 0, 7); g.fill(); }
+        g.fillStyle = hc ? '#000' : '#ffe9a8'; g.beginPath(); g.arc(x, top, 5 * e, 0, 7); g.fill();
+    }
+    const bpm = G.pulse && now - G.pulseAt < 8000 ? G.pulse : 0;
+    const beat = bpm ? 0.5 + 0.5 * Math.sin(2 * Math.PI * (now / 60000) * bpm) : 0.5 + 0.5 * Math.sin(2 * Math.PI * pc.phase);
+    for (const p of G.flies) {
+        const x = p.x + Math.sin(now * tm / 1500 * p.s + p.o) * 30, y = p.y + Math.cos(now * tm / 1900 * p.s + p.o) * 18, a = 0.25 + 0.75 * beat * p.b;
+        g.fillStyle = 'rgba(255,240,140,' + a.toFixed(2) + ')'; g.beginPath(); g.arc(x, y, 2.5 + 2 * beat, 0, 7); g.fill();
+    }
+    g.fillStyle = hc ? '#fff' : '#cdd3f5'; g.font = '13px "Segoe UI", sans-serif';
+    g.fillText('Flowers: ' + G.flowers.length + (bpm ? '  |  fireflies pulse with your heartbeat' : ''), 10, 18);
+}
+
 // ---------- Hidden simulation (Ctrl+Shift+S start/stop, Ctrl+Shift+T toggle tension) ----------
 async function startSim() {
     build();
@@ -284,7 +351,7 @@ async function startSim() {
     st.simTimer = setInterval(() => {
         if (st.tense && st.nudgeOpen && Date.now() - pc.t0 > 20000) st.tense = false;
         const sb = $('gbn-sim-btn'); if (sb) sb.textContent = st.tense ? 'Make breathing calm' : 'Make breathing tense';
-        onBreathing((st.tense ? 23 : 15) + (Math.random() * 2 - 1));
+        onBreathing((st.tense ? 23 : 15) + (Math.random() * 2 - 1)); onPulse(66 + Math.random() * 4);
     }, 1000);
 }
 
@@ -326,7 +393,7 @@ function drawTrace() {
     g.stroke();
 }
 
-module.exports = { onTrace, ensureConsent, onStart() { if (!st.sim) { build(); $('gbn-chip').querySelector('span').textContent = 'Camera on'; begin(); } }, onBreathing, onStop: end };
+module.exports = { onTrace, ensureConsent, onStart() { if (!st.sim) { build(); $('gbn-chip').querySelector('span').textContent = 'Camera on'; begin(); } }, onBreathing, onPulse, onStop: end };
 
 // build on load, so the shortcuts and the settings pill exist before Start is pressed
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', build); else build();
