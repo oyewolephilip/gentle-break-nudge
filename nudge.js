@@ -160,6 +160,8 @@ function begin() {
 function end() {
     clearInterval(st.tickTimer); clearInterval(st.simTimer); st.simTimer = null; clearInterval(st.simTimer2); st.sim = false;
     if (!$('gbn-panel')) return;
+    const sb = $('gbn-sim-btn'); if (sb) sb.style.display = 'none';
+    const nb = $('gbn-now-btn'); if (nb) nb.style.display = 'none';
     const was = st.phase !== 'idle', s = st.stats;
     st.phase = 'idle'; st.stats = null; hideNudge(); show('gbn-chip', false); $('gbn-pause').disabled = true;
     setStatus('Not running.');
@@ -275,10 +277,13 @@ async function startSim() {
     if (!(await ensureConsent())) return;
     st.sim = true; st.tense = false; begin();
     $('gbn-chip').querySelector('span').textContent = 'Simulation (no camera)';
+    { let b = $('gbn-sim-btn'); if (!b) { b = document.createElement('button'); b.id = 'gbn-sim-btn'; b.style.cssText = 'border:0;border-radius:999px;padding:4px 12px;background:#ffd9c2;color:#1b2440;font:inherit;cursor:pointer'; $('gbn-chip').insertBefore(b, $('gbn-chip-stop')); b.addEventListener('click', () => { st.tense = !st.tense; }); } b.textContent = 'Make breathing tense'; b.style.display = 'inline-block'; }
+    { let n = $('gbn-now-btn'); if (!n) { n = document.createElement('button'); n.id = 'gbn-now-btn'; n.textContent = 'Show nudge now'; n.style.cssText = 'border:0;border-radius:999px;padding:4px 12px;background:#c9a7ff;color:#1b2440;font:inherit;cursor:pointer'; $('gbn-chip').insertBefore(n, $('gbn-chip-stop')); n.addEventListener('click', () => { if (st.phase === 'monitoring' && !st.nudgeOpen) showNudge('tension'); else setStatus('Wait until the status says Monitoring, then try again.'); }); } n.style.display = 'inline-block'; }
     st.simTimer2 = setInterval(() => { const t = Date.now(), rt = st.tense ? 23 : 15; onTrace([{ timestamp: t * 1000, value: Math.sin(2 * Math.PI * (t / 60000) * rt) }]); }, 100);
     // In simulation, tension fades once the breathing circle has been running a while, so the live feedback can be demonstrated.
     st.simTimer = setInterval(() => {
         if (st.tense && st.nudgeOpen && Date.now() - pc.t0 > 20000) st.tense = false;
+        const sb = $('gbn-sim-btn'); if (sb) sb.textContent = st.tense ? 'Make breathing calm' : 'Make breathing tense';
         onBreathing((st.tense ? 23 : 15) + (Math.random() * 2 - 1));
     }, 1000);
 }
