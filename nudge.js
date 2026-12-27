@@ -86,6 +86,9 @@ function build() {
   <label><span>Soft chime</span><input type="checkbox" id="gbn-chime"></label>
   <label><span>Night sounds (garden)</span><input type="checkbox" id="gbn-night"></label>
   <label><span>High contrast, larger text</span><input type="checkbox" id="gbn-hc"></label>
+  <button class="gbn-btn" id="gbn-preview" style="display:block;margin-bottom:8px">Preview night garden</button>
+  <button class="gbn-btn" id="gbn-testnote" style="display:block;margin-bottom:8px">Test notification</button>
+  <button class="gbn-btn" id="gbn-testnote" style="display:block;margin-bottom:8px">Test notification</button>
   <button class="gbn-btn" id="gbn-pause" disabled>Pause monitoring</button><br>
   <button id="gbn-link">Withdraw camera consent</button></div>
 <div id="gbn-overlay" role="dialog" aria-modal="true" aria-label="Time for a short break"><div class="gbn-row" id="gbn-mode" style="margin-bottom:10px"><button class="gbn-btn" id="gbn-m-circle" aria-pressed="true">Circle</button><button class="gbn-btn" id="gbn-m-garden" aria-pressed="false">Garden</button></div><canvas id="gbn-garden" width="520" height="240" style="display:none;max-width:92%;border-radius:16px;margin-bottom:6px" role="img" aria-label="Night garden with 0 flowers"></canvas><div id="gbn-circle"></div><div id="gbn-cue" aria-hidden="true">Breathe in</div>
@@ -96,7 +99,7 @@ function build() {
 <div id="gbn-consent" role="dialog" aria-modal="true" aria-labelledby="gbn-consent-h"><h2 id="gbn-consent-h">Before the camera turns on</h2>
   <p>Gentle Break Nudge uses your camera to estimate your breathing rate while you work, and suggests a short break when your breathing runs faster than your own usual for a while, or when it has been a long time since your last break.</p>
   <p>Camera frames go to the SmartSpectra SDK to calculate readings. This app does not save video or readings. The SDK also sends usage summaries to Presage by default (device model, frame-rate statistics, error codes), but not your video or your breathing values. Presage can link these summaries to this app’s SDK account. This is a wellbeing helper, not a medical device.</p>
-  <p>The camera is on only after you press Start. A “Camera on” badge stays visible, and you can press Stop at any time.</p>
+  <p>The camera is on only after you press Start. A “Camera on” badge stays visible while this window is open. If you close the window while the camera is on, the app keeps running in the system tray, and the tray icon tells you when the camera is on. You can press Stop, or choose Quit from the tray menu, at any time.</p>
   <div class="gbn-row"><button class="gbn-btn gbn-primary" id="gbn-agree">I agree, continue</button><button class="gbn-btn" id="gbn-decline">Not now</button></div></div>
 <div id="gbn-summary" role="dialog" aria-modal="true" aria-labelledby="gbn-sum-h"><h2 id="gbn-sum-h">Session summary</h2><p id="gbn-sum-body"></p>
   <div class="gbn-row"><button class="gbn-btn gbn-primary" id="gbn-sum-close">Close</button></div></div>`;
@@ -111,6 +114,9 @@ function build() {
     $('gbn-title').addEventListener('click', toggleTitle);
     $('gbn-title').addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleTitle(); } });
     $('gbn-pause').addEventListener('click', togglePause);
+    $('gbn-preview').addEventListener('click', previewGarden);
+    $('gbn-testnote').addEventListener('click', () => post('NOTIFY:This is a test. Click me to open the app.'));
+    $('gbn-testnote').addEventListener('click', () => post('NOTIFY:This is a test. Click me to open the app.'));
     $('gbn-pause2').addEventListener('click', togglePause);
     $('gbn-dismiss').addEventListener('click', dismiss);
     $('gbn-m-circle').addEventListener('click', () => setMode('circle'));
@@ -118,7 +124,7 @@ function build() {
     $('gbn-snooze').addEventListener('click', snooze);
     $('gbn-sum-close').addEventListener('click', () => show('gbn-summary', false));
     $('gbn-chip-stop').addEventListener('click', () => { if (st.sim) end(); else { const b = $('btn-stop'); if (b) b.click(); end(); } });
-    $('gbn-link').addEventListener('click', () => { store.set('consent', 'no'); setStatus('Consent withdrawn. You’ll be asked again before the camera starts.'); });
+    $('gbn-link').addEventListener('click', () => { store.set('consent2', 'no'); setStatus('Consent withdrawn. You’ll be asked again before the camera starts.'); });
     window.addEventListener('keydown', (e) => {
         if (e.ctrlKey && e.shiftKey && e.code === 'KeyS') { startSim(); return; }          // hidden demo shortcuts
         if (e.ctrlKey && e.shiftKey && e.code === 'KeyT' && st.sim) { st.tense = !st.tense; return; }
@@ -142,10 +148,10 @@ function show(id, on) { $(id).style.display = on ? (id === 'gbn-panel' ? 'block'
 // ---------- Consent ----------
 function ensureConsent() {
     build();
-    if (store.get('consent', 'no') === 'yes') return Promise.resolve(true);
+    if (store.get('consent2', 'no') === 'yes') return Promise.resolve(true);
     return new Promise((resolve) => {
         show('gbn-consent', true); $('gbn-agree').focus();
-        const done = (ok) => { show('gbn-consent', false); if (ok) store.set('consent', 'yes'); resolve(ok); };
+        const done = (ok) => { show('gbn-consent', false); if (ok) store.set('consent2', 'yes'); resolve(ok); };
         $('gbn-agree').onclick = () => done(true);
         $('gbn-decline').onclick = () => done(false);
     });
@@ -165,6 +171,7 @@ function end() {
     if (!$('gbn-panel')) return;
     const sb = $('gbn-sim-btn'); if (sb) sb.style.display = 'none';
     const nb = $('gbn-now-btn'); if (nb) nb.style.display = 'none';
+    post('CAMERA:off');
     const was = st.phase !== 'idle', s = st.stats;
     st.phase = 'idle'; st.stats = null; hideNudge(); show('gbn-chip', false); $('gbn-pause').disabled = true;
     setStatus('Not running.');
@@ -239,6 +246,7 @@ function frame(ts) {
 }
 
 function showNudge(reason) {
+    if (!st.preview && inBackground()) { askInBackground(reason); return; }
     st.nudgeOpen = true; st.settledSince = null; st.settled = false; st.liveAt = 0; st.nudgeAt = Date.now(); st.trace = []; guideHist.length = 0;
     st.stats.nudges++; st.stats[reason]++;
     const msg = reason === 'tension'
@@ -254,7 +262,7 @@ function showNudge(reason) {
 }
 
 function hideNudge() {
-    st.nudgeOpen = false; cancelAnimationFrame(pc.raf); clearTimeout(st.endTimer); nightSound(false);
+    st.nudgeOpen = false; cancelAnimationFrame(pc.raf); clearTimeout(st.endTimer); nightSound(false); clearInterval(st.prevTimer); st.preview = false;
     try { speechSynthesis.cancel(); } catch { /* speech unavailable */ }
     if ($('gbn-overlay')) show('gbn-overlay', false);
     if (st.returnFocus && st.returnFocus.focus) { try { st.returnFocus.focus(); } catch { /* element gone */ } st.returnFocus = null; }
@@ -274,7 +282,7 @@ function togglePause() {
     }
 }
 
-st.mode = store.get('mode', 'circle') === 'garden' ? 'garden' : 'circle';
+st.mode = store.get('mode', 'garden') === 'circle' ? 'circle' : 'garden';
 const G = { flowers: [], pulse: 0, pulseAt: 0, flies: [] };
 const FLOWER_COLS = ['#ff9ec4', '#ffd27a', '#b9a6ff', '#8fe0c0', '#ff8f8f'];
 for (let i = 0; i < 14; i++) G.flies.push({ x: 20 + Math.random() * 480, y: 40 + Math.random() * 130, s: 0.7 + Math.random() * 0.6, o: Math.random() * 6.28, b: 0.6 + Math.random() * 0.4 });
@@ -337,6 +345,31 @@ function drawGarden() {
     g.fillText('Flowers: ' + G.flowers.length + (bpm ? '  |  fireflies pulse with your heartbeat' : ''), 10, 18);
 }
 
+// ---------- Background mode: ask by notification when the window is not in front ----------
+const post = (msg) => { try { console.log('GBN_' + msg); } catch (e) { /* console unavailable */ } };
+const inBackground = () => document.hidden || !document.hasFocus();
+st.pending = null;
+function askInBackground(reason) {
+    st.pending = { reason, at: Date.now() };
+    st.snoozeUntil = Date.now() + CFG.snoozeMs;
+    post('NOTIFY:' + (reason === 'tension'
+        ? 'Your breathing has run above your usual for a while. Click to take a short calming moment in the night garden.'
+        : 'You have been working a while. Click to take a short break.'));
+}
+window.addEventListener('focus', () => {
+    if (!st.pending) return;
+    const p = st.pending; st.pending = null;
+    if (Date.now() - p.at < 5 * 60 * 1000 && !st.nudgeOpen && st.phase !== 'idle') showNudge(p.reason);
+});
+function previewGarden() {
+    if (st.nudgeOpen) return;
+    st.preview = true; st.stats = st.stats || newStats(); st.baseline = st.baseline || 15; st.nudgeAt = Date.now();
+    st.recent = [14]; st.lastReadingAt = Date.now();
+    clearInterval(st.prevTimer);
+    st.prevTimer = setInterval(() => { st.recent = [13 + Math.random() * 2]; st.lastReadingAt = Date.now(); }, 1000);
+    showNudge('tension'); setMode('garden');
+}
+
 // ---------- Hidden simulation (Ctrl+Shift+S start/stop, Ctrl+Shift+T toggle tension) ----------
 async function startSim() {
     build();
@@ -393,7 +426,7 @@ function drawTrace() {
     g.stroke();
 }
 
-module.exports = { onTrace, ensureConsent, onStart() { if (!st.sim) { build(); $('gbn-chip').querySelector('span').textContent = 'Camera on'; begin(); } }, onBreathing, onPulse, onStop: end };
+module.exports = { onTrace, ensureConsent, onStart() { if (!st.sim) { build(); $('gbn-chip').querySelector('span').textContent = 'Camera on'; begin(); post('CAMERA:on'); } }, onBreathing, onPulse, onStop: end };
 
 // build on load, so the shortcuts and the settings pill exist before Start is pressed
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', build); else build();
